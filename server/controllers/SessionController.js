@@ -283,7 +283,7 @@ class SessionController {
       return res.sendStatus(400)
     }
 
-    const playbackSession = this.playbackSessionManager.getSession(req.params.id)
+    const playbackSession = await this.playbackSessionManager.getOrRestoreSession(req.params.id)
     if (!playbackSession) {
       Logger.error(`[SessionController] Unable to find playback session with id=${req.params.id}`)
       return res.sendStatus(404)
@@ -335,8 +335,8 @@ class SessionController {
    * @param {Response} res
    * @param {NextFunction} next
    */
-  openSessionMiddleware(req, res, next) {
-    var playbackSession = this.playbackSessionManager.getSession(req.params.id)
+  async openSessionMiddleware(req, res, next) {
+    const playbackSession = await this.playbackSessionManager.getOrRestoreSession(req.params.id)
     if (!playbackSession) return res.sendStatus(404)
 
     if (playbackSession.userId !== req.user.id && !req.user.isAdminOrUp) {

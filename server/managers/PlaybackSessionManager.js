@@ -4,6 +4,7 @@ const serverVersion = require('../../package.json').version
 const Logger = require('../Logger')
 const SocketAuthority = require('../SocketAuthority')
 const Database = require('../Database')
+const { Op } = require('sequelize')
 
 const date = require('../libs/dateAndTime')
 const fs = require('../libs/fsExtra')
@@ -16,6 +17,9 @@ const PlaybackSession = require('../objects/PlaybackSession')
 const DeviceInfo = require('../objects/DeviceInfo')
 const Stream = require('../objects/Stream')
 
+// Open sessions not updated for this long are closed, and are not restored from the database
+const STALE_SESSION_AGE_MS = 1000 * 60 * 60 * 36
+
 class PlaybackSessionManager {
   constructor() {
     this.StreamsPath = Path.join(global.MetadataPath, 'streams')
@@ -24,6 +28,11 @@ class PlaybackSessionManager {
 
     /** @type {PlaybackSession[]} */
     this.sessions = []
+
+    /** @type {Map<string, Promise<PlaybackSession|null>>} */
+    this.pendingRestores = new Map()
+    /** Ids of sessions closed since this server started, which must not be restored */
+    this.closedSessionIds = new Set()
   }
 
   /**
@@ -35,6 +44,76 @@ class PlaybackSessionManager {
   getSession(sessionId) {
     return this.sessions.find((s) => s.id === sessionId)
   }
+
+  /**
+   * Get open session by id, restoring it from the database when the server lost it,
+   * e.g. after a restart. Concurrent requests for the same session share one restore.
+   *
+   * @param {string} sessionId
+   * @returns {Promise<PlaybackSession|null>}
+   */
+  async getOrRestoreSession(sessionId) {
+    const openSession = this.getSession(sessionId)
+    if (openSession) return openSession
+
+    let restore = this.pendingRestores.get(sessionId)
+    if (!restore) {
+      restore = this.restoreSession(sessionId).finally(() => this.pendingRestores.delete(sessionId))
+      this.pendingRestores.set(sessionId, restore)
+    }
+    return restore
+  }
+
+  /**
+   * Put a saved direct play session back in the open sessions, for a session the server
+   * lost rather than closed. Returns null, and leaves it closed, when:
+   * - it was closed since this server started (closedSessionIds)
+   * - it is a transcode session, whose stream ended with the old process
+   * - it was not updated within STALE_SESSION_AGE_MS
+   * - the same user and device started a newer session since
+   * A session closed before a restart has no closed marker in the database, so it can be
+   * restored if nothing newer replaced it; it is then closed as stale after STALE_SESSION_AGE_MS.
+   *
+   * @param {string} sessionId
+   * @returns {Promise<PlaybackSession|null>}
+   */
+  async restoreSession(sessionId) {
+    const refuse = (reason) => {
+      Logger.debug(`[PlaybackSessionManager] Not restoring playback session ${sessionId}: ${reason}`)
+      return null
+    }
+    if (this.closedSessionIds.has(sessionId)) return refuse('closed since server start')
+
+    try {
+      const session = await Database.getPlaybackSession(sessionId)
+      if (!session) return refuse('not in the database')
+      if (session.playMethod !== PlayMethod.DIRECTPLAY) return refuse(`play method ${session.playMethod} is not direct play`)
+      if (session.updatedAt < Date.now() - STALE_SESSION_AGE_MS) return refuse('stale')
+
+      const newerSessionCount = await Database.playbackSessionModel.count({
+        where: { userId: session.userId, deviceId: session.deviceId || null, createdAt: { [Op.gt]: new Date(session.startedAt) } }
+      })
+      if (newerSessionCount) return refuse('a newer session on the same device was saved')
+
+      const libraryItem = await Database.libraryItemModel.getExpandedById(session.libraryItemId)
+      if (!libraryItem) return refuse('library item not found')
+
+      // Checked after the awaits so a session started meanwhile is seen
+      if (this.closedSessionIds.has(sessionId)) return refuse('closed since server start')
+      if (this.sessions.some((s) => s.userId === session.userId && s.deviceId === session.deviceId)) return refuse('a newer session on the same device is open')
+
+      session.audioTracks = libraryItem.getTrackList(session.episodeId)
+      session.chapters = libraryItem.media.getChapters(session.episodeId)
+      session.lastSave = Date.now() // saveSession updates the existing row when lastSave is set
+      this.sessions.push(session)
+      Logger.info(`[PlaybackSessionManager] Restored playback session "${session.displayTitle}" (${session.id}) from the database (Device: ${session.deviceDescription})`)
+      return session
+    } catch (error) {
+      Logger.error(`[PlaybackSessionManager] Failed to restore playback session ${sessionId}`, error)
+      return null
+    }
+  }
+
   getUserSession(userId) {
     return this.sessions.find((s) => s.userId === userId)
   }
@@ -460,6 +539,7 @@ class PlaybackSessionManager {
       await session.stream.close()
     }
     this.sessions = this.sessions.filter((s) => s.id !== sessionId)
+    this.closedSessionIds.add(sessionId)
     Logger.debug(`[PlaybackSessionManager] Removed session "${sessionId}"`)
   }
 
@@ -495,7 +575,7 @@ class PlaybackSessionManager {
    * Close all open sessions that have not been updated in the last 36 hours
    */
   async closeStaleOpenSessions() {
-    const updatedAtTimeCutoff = Date.now() - 1000 * 60 * 60 * 36
+    const updatedAtTimeCutoff = Date.now() - STALE_SESSION_AGE_MS
     const staleSessions = this.sessions.filter((session) => session.updatedAt < updatedAtTimeCutoff)
     for (const session of staleSessions) {
       const sessionLastUpdate = new Date(session.updatedAt)
